@@ -6,6 +6,9 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
@@ -103,6 +106,7 @@ import java.io.File
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteOrder
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -517,43 +521,174 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopVoiceRecordingAndCreate(name: String) {
-        val trimmedName = name.trim().ifBlank { "Voice ${voices.value.size + 1}" }
         val result = recorder.stop() ?: return
+        createVoice(name) { reference ->
+            try {
+                result.file.copyTo(reference, overwrite = true)
+                result.durationMillis
+            } finally {
+                result.file.delete()
+            }
+        }
+    }
+
+    fun importVoice(name: String, uri: Uri) {
+        if (_uiState.value.busy || recorderState.value.isRecording) return
+        createVoice(name) { reference ->
+            val audio = decodeVoiceReference(uri)
+            reference.outputStream().use { writeWav(it, audio, 24_000) }
+            audio.size * 1000L / 24_000L
+        }
+    }
+
+    // Decode at most the first 30 seconds locally, without microphone access.
+    private fun decodeVoiceReference(uri: Uri): FloatArray {
+        val extractor = MediaExtractor()
+        var decoder: MediaCodec? = null
+        try {
+            extractor.setDataSource(getApplication<Application>(), uri, null)
+            val track = (0 until extractor.trackCount).firstOrNull { index ->
+                extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
+                    ?.startsWith("audio/") == true
+            } ?: error("No audio track found in this file")
+            extractor.selectTrack(track)
+            val format = extractor.getTrackFormat(track)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: error("Unknown audio format")
+            val codec = MediaCodec.createDecoderByType(mime)
+            decoder = codec
+            codec.configure(format, null, null, 0)
+            codec.start()
+
+            var sourceRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            var encoding = AudioFormat.ENCODING_PCM_16BIT
+            require(sourceRate in 8_000..192_000 && channels in 1..8) { "Unsupported audio format" }
+            // Fixed upper bound prevents long recordings from exhausting RAM.
+            val mono = FloatArray(192_000 * 30)
+            var count = 0
+            var inputEnded = false
+            var outputEnded = false
+            val info = MediaCodec.BufferInfo()
+            var lastProgress = SystemClock.elapsedRealtime()
+            while (!outputEnded && count < sourceRate * 30) {
+                if (SystemClock.elapsedRealtime() - lastProgress > 20_000L) {
+                    error("Audio decoder timed out")
+                }
+                if (!inputEnded) {
+                    val inputIndex = codec.dequeueInputBuffer(10_000L)
+                    if (inputIndex >= 0) {
+                        val input = codec.getInputBuffer(inputIndex) ?: error("Audio decoder input unavailable")
+                        input.clear()
+                        val size = extractor.readSampleData(input, 0)
+                        if (size < 0) {
+                            codec.queueInputBuffer(inputIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputEnded = true
+                        } else {
+                            codec.queueInputBuffer(inputIndex, 0, size, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                        lastProgress = SystemClock.elapsedRealtime()
+                    }
+                }
+                val outputIndex = codec.dequeueOutputBuffer(info, 10_000L)
+                if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val decoded = codec.outputFormat
+                    val newRate = decoded.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    val newChannels = decoded.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    require(newRate in 8_000..192_000 && newChannels in 1..8) { "Unsupported decoded audio format" }
+                    require(count == 0 || (newRate == sourceRate && newChannels == channels)) { "Audio format changed during decoding" }
+                    sourceRate = newRate
+                    channels = newChannels
+                    encoding = if (decoded.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                        decoded.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                    } else AudioFormat.ENCODING_PCM_16BIT
+                    lastProgress = SystemClock.elapsedRealtime()
+                } else if (outputIndex >= 0) {
+                    try {
+                        if (info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            val buffer = codec.getOutputBuffer(outputIndex) ?: error("Audio decoder output unavailable")
+                            buffer.position(info.offset)
+                            buffer.limit(info.offset + info.size)
+                            buffer.order(ByteOrder.nativeOrder())
+                            val bytesPerSample = when (encoding) {
+                                AudioFormat.ENCODING_PCM_16BIT -> 2
+                                AudioFormat.ENCODING_PCM_FLOAT -> 4
+                                else -> error("Unsupported PCM encoding: $encoding")
+                            }
+                            val frameBytes = bytesPerSample * channels
+                            while (buffer.remaining() >= frameBytes && count < sourceRate * 30) {
+                                var sum = 0f
+                                repeat(channels) {
+                                    sum += if (encoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                                        buffer.getFloat()
+                                    } else {
+                                        buffer.getShort() / 32768f
+                                    }
+                                }
+                                mono[count++] = sum / channels
+                            }
+                        }
+                        outputEnded = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                    } finally {
+                        codec.releaseOutputBuffer(outputIndex, false)
+                    }
+                    lastProgress = SystemClock.elapsedRealtime()
+                }
+            }
+            require(count >= sourceRate) { "Choose an audio recording of at least one second" }
+            require((0 until count).any { kotlin.math.abs(mono[it]) > 0.001f }) { "The recording appears to be silent" }
+            val outputCount = (count.toLong() * 24_000L / sourceRate).toInt()
+            return FloatArray(outputCount) { index ->
+                val position = index.toDouble() * sourceRate / 24_000.0
+                val left = position.toInt().coerceAtMost(count - 1)
+                val right = (left + 1).coerceAtMost(count - 1)
+                val fraction = (position - left).toFloat().coerceIn(0f, 1f)
+                mono[left] * (1f - fraction) + mono[right] * fraction
+            }
+        } finally {
+            decoder?.let { codec ->
+                runCatching { codec.stop() }
+                runCatching { codec.release() }
+            }
+            extractor.release()
+        }
+    }
+
+    private fun createVoice(name: String, prepareReference: (File) -> Long) {
+        if (_uiState.value.busy) return
+        val trimmedName = name.trim().ifBlank { "Voice ${voices.value.size + 1}" }
         viewModelScope.launch {
             startBusy(status = "Creating voice embedding")
+            val voiceId = "voice-${java.util.UUID.randomUUID()}"
+            val targetDir = File(voiceDir, voiceId)
             val created = runCatching {
-                withContext(Dispatchers.IO) {
+                val voice = withContext(Dispatchers.IO) {
+                    targetDir.mkdirs()
+                    val reference = File(targetDir, "reference.wav")
+                    val durationMillis = prepareReference(reference)
                     val native = ensureEngineLoaded(selectedVariant())
                     val caps = native.getModelCapabilities()
                     if (caps?.supportsCloning == false) {
                         error("The loaded model does not expose a speaker encoder.")
                     }
-
-                    val voiceId = "voice-${System.currentTimeMillis()}"
-                    val targetDir = File(voiceDir, voiceId).apply { mkdirs() }
-                    val reference = File(targetDir, "reference.wav")
-                    result.file.copyTo(reference, overwrite = true)
-                    runCatching { result.file.delete() }
-
                     val embedding = File(targetDir, "speaker.json")
                     if (!native.extractSpeakerEmbedding(reference.absolutePath, embedding.absolutePath)) {
                         error(native.getLastError() ?: "Speaker embedding extraction failed")
                     }
-
                     VoiceProfileEntity(
                         voiceId = voiceId,
                         name = makeUniqueVoiceName(trimmedName),
                         referenceWavPath = reference.absolutePath,
                         speakerEmbeddingPath = embedding.absolutePath,
-                        durationMillis = result.durationMillis,
+                        durationMillis = durationMillis,
                     )
                 }
+                dao.insertVoice(voice)
+                voice
             }
-
+            stopBusyTicker()
             created.fold(
                 onSuccess = { voice ->
-                    dao.insertVoice(voice)
-                    stopBusyTicker()
                     _uiState.update {
                         it.copy(
                             busy = false,
@@ -564,7 +699,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 },
                 onFailure = { throwable ->
-                    stopBusyTicker()
+                    withContext(Dispatchers.IO) { runCatching { targetDir.deleteRecursively() } }
                     _uiState.update {
                         it.copy(
                             busy = false,
@@ -1172,6 +1307,11 @@ private fun VoicesScreen(viewModel: MainViewModel) {
         hasPermission = granted
         if (granted) viewModel.startVoiceRecording()
     }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            viewModel.importVoice(voiceName, uri)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -1226,6 +1366,24 @@ private fun VoicesScreen(viewModel: MainViewModel) {
                     ) {
                         Text("Cancel")
                     }
+                }
+                OutlinedButton(
+                    onClick = { importLauncher.launch(arrayOf("audio/*")) },
+                    enabled = state.modelReady && !state.busy && !recorderState.isRecording && state.supportsCloning != false,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Import Audio (MP3 / WAV / M4A)")
+                }
+                Text(
+                    "Uses the first 30 seconds locally. No microphone required.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (state.busy) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text(state.status, style = MaterialTheme.typography.bodySmall)
+                }
+                state.error?.let { error ->
+                    Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
                 }
                 if (state.supportsCloning == false) {
                     Text(
