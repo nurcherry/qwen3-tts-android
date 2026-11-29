@@ -156,6 +156,7 @@ private val backendOptions = listOf(
 )
 
 private val defaultBackendOption = backendOptions.first { it.id == "cpu" }
+private val referenceDurations = listOf(30, 60, 120, 180)
 
 private object QwenModel {
     private const val repo = "Serveurperso/Qwen3-TTS-GGUF"
@@ -171,16 +172,19 @@ private object QwenModel {
         tokenizerSizeBytes = 254_974_752L,
     )
 
-    val variants = listOf(defaultVariant)
-
-    val obsoleteFileNames = setOf(
-        "qwen-talker-0.6b-base-Q8_0.gguf",
-        "qwen-talker-0.6b-base-NVFP4.gguf",
-        "qwen-tokenizer-12hz-Q8_0.gguf",
+    private val highQualityVariant = variant(
+        id = "q8_0",
+        label = "Q8_0 (experimental)",
+        displayName = "Qwen3-TTS 0.6B Q8_0",
+        talkerName = "qwen-talker-0.6b-base-Q8_0.gguf",
+        tokenizerName = "qwen-tokenizer-12hz-Q8_0.gguf",
+        talkerSizeBytes = 992_615_488L,
+        tokenizerSizeBytes = 291_150_624L,
+        talkerUrl = "https://huggingface.co/$repo/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-talker-0.6b-base-Q8_0.gguf?download=true",
+        tokenizerUrl = "https://huggingface.co/$repo/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-tokenizer-12hz-Q8_0.gguf?download=true",
     )
 
-    // Q8_0 and NVFP4 used to be available here. The Android app now intentionally
-    // ships one supported path: Q4_K_M.
+    val variants = listOf(defaultVariant, highQualityVariant)
 
     fun variantById(id: String): ModelVariant =
         variants.firstOrNull { it.id == id } ?: defaultVariant
@@ -211,6 +215,7 @@ private object QwenModel {
 data class QwenTtsUiState(
     val text: String = "Hello World from Qwen3 TTS running on Android on-device!",
     val selectedModelId: String = QwenModel.defaultVariant.id,
+    val referenceSeconds: Int = 180,
     val selectedBackendId: String = defaultBackendOption.id,
     val selectedVoiceId: String? = null,
     val activeBackendName: String? = null,
@@ -251,9 +256,14 @@ data class QwenTtsUiState(
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val modelDir = File(application.filesDir, "qwen3-tts-models")
+    private fun modelDirectory(variant: ModelVariant): File =
+        if (variant.id == QwenModel.defaultVariant.id) modelDir else File(modelDir, variant.id)
+
     private val voiceDir = File(application.filesDir, "voices")
     private val generationDir = File(application.filesDir, "generations")
     private val dao = QwenDatabase.getDatabase(application).qwenDao()
+    private val preferences = application.getSharedPreferences("qwen_settings", android.content.Context.MODE_PRIVATE)
+    private val initialVariant = QwenModel.variantById(preferences.getString("model_id", QwenModel.defaultVariant.id) ?: QwenModel.defaultVariant.id)
     private val recorder = VoiceRecorder()
 
     val voices = dao.observeVoices().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -262,8 +272,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _uiState = MutableStateFlow(
         QwenTtsUiState(
-            modelReady = isModelReady(QwenModel.defaultVariant),
-            downloadTotalBytes = QwenModel.defaultVariant.totalBytes,
+            selectedModelId = initialVariant.id,
+            referenceSeconds = preferences.getInt("reference_seconds", 180).takeIf { it in referenceDurations } ?: 180,
+            modelReady = isModelReady(initialVariant),
+            downloadTotalBytes = initialVariant.totalBytes,
         ),
     )
     val uiState = _uiState.asStateFlow()
@@ -303,14 +315,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
+    fun updateReferenceSeconds(seconds: Int) {
+        if (_uiState.value.busy || recorderState.value.isRecording || seconds !in referenceDurations) return
+        preferences.edit().putInt("reference_seconds", seconds).apply()
+        _uiState.update { it.copy(referenceSeconds = seconds) }
+    }
+
     fun selectModel(modelId: String) {
-        if (_uiState.value.busy || _uiState.value.selectedModelId == modelId) return
+        if (_uiState.value.busy || recorderState.value.isRecording || _uiState.value.selectedModelId == modelId) return
         val variant = QwenModel.variantById(modelId)
         stopAudio()
         engine?.close()
         engine = null
         generatedAudio = null
         val ready = isModelReady(variant)
+        preferences.edit().putString("model_id", variant.id).apply()
         _uiState.update {
             it.copy(
                 selectedModelId = variant.id,
@@ -353,7 +372,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             val result = runCatching {
                 withContext(Dispatchers.IO) {
-                    modelDir.mkdirs()
+                    val directory = modelDirectory(variant)
+                    check(directory.isDirectory || directory.mkdirs()) { "Could not create model directory" }
                     downloadFiles(variant)
                 }
             }
@@ -445,7 +465,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     try {
                         native.synthesize(
                             text = text,
-                            speakerEmbeddingPath = selectedVoice?.speakerEmbeddingPath,
+                            speakerEmbeddingPath = selectedVoice?.let { voice ->
+                                ensureVoiceEmbedding(native, variant, voice)
+                            },
                             params = QwenEngine.NativeParams(languageId = _uiState.value.selectedLanguageId),
                         )
                     } finally {
@@ -534,15 +556,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importVoice(name: String, uri: Uri) {
         if (_uiState.value.busy || recorderState.value.isRecording) return
+        val maxSeconds = _uiState.value.referenceSeconds
         createVoice(name) { reference ->
-            val audio = decodeVoiceReference(uri)
-            reference.outputStream().use { writeWav(it, audio, 24_000) }
+            val audio = decodeVoiceReference(uri, maxSeconds)
+            reference.outputStream().buffered().use { writeWav(it, audio, 24_000) }
             audio.size * 1000L / 24_000L
         }
     }
 
-    // Decode at most the first 30 seconds locally, without microphone access.
-    private fun decodeVoiceReference(uri: Uri): FloatArray {
+    // Decode the selected duration locally, without microphone access.
+    private fun decodeVoiceReference(uri: Uri, maxSeconds: Int): FloatArray {
+        require(maxSeconds in referenceDurations) { "Unsupported reference duration" }
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         try {
@@ -563,14 +587,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             var encoding = AudioFormat.ENCODING_PCM_16BIT
             require(sourceRate in 8_000..192_000 && channels in 1..8) { "Unsupported audio format" }
-            // Fixed upper bound prevents long recordings from exhausting RAM.
-            val mono = FloatArray(192_000 * 30)
+            // Allocate for the actual source rate, rather than the maximum supported rate.
+            var mono = FloatArray(sourceRate * maxSeconds)
             var count = 0
             var inputEnded = false
             var outputEnded = false
             val info = MediaCodec.BufferInfo()
             var lastProgress = SystemClock.elapsedRealtime()
-            while (!outputEnded && count < sourceRate * 30) {
+            while (!outputEnded && count < sourceRate * maxSeconds) {
                 if (SystemClock.elapsedRealtime() - lastProgress > 20_000L) {
                     error("Audio decoder timed out")
                 }
@@ -597,6 +621,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val newChannels = decoded.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                     require(newRate in 8_000..192_000 && newChannels in 1..8) { "Unsupported decoded audio format" }
                     require(count == 0 || (newRate == sourceRate && newChannels == channels)) { "Audio format changed during decoding" }
+                    if (newRate != sourceRate) mono = FloatArray(newRate * maxSeconds)
                     sourceRate = newRate
                     channels = newChannels
                     encoding = if (decoded.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
@@ -616,7 +641,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 else -> error("Unsupported PCM encoding: $encoding")
                             }
                             val frameBytes = bytesPerSample * channels
-                            while (buffer.remaining() >= frameBytes && count < sourceRate * 30) {
+                            while (buffer.remaining() >= frameBytes && count < sourceRate * maxSeconds) {
                                 var sum = 0f
                                 repeat(channels) {
                                     sum += if (encoding == AudioFormat.ENCODING_PCM_FLOAT) {
@@ -666,12 +691,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     targetDir.mkdirs()
                     val reference = File(targetDir, "reference.wav")
                     val durationMillis = prepareReference(reference)
-                    val native = ensureEngineLoaded(selectedVariant())
+                    val variant = selectedVariant()
+                    val native = ensureEngineLoaded(variant)
                     val caps = native.getModelCapabilities()
                     if (caps?.supportsCloning == false) {
                         error("The loaded model does not expose a speaker encoder.")
                     }
-                    val embedding = File(targetDir, "speaker.json")
+                    val embedding = embeddingFile(targetDir, variant)
+                    _uiState.update { it.copy(status = "Extracting voice from ${durationMillis / 1000}s of audio") }
                     if (!native.extractSpeakerEmbedding(reference.absolutePath, embedding.absolutePath)) {
                         error(native.getLastError() ?: "Speaker embedding extraction failed")
                     }
@@ -709,6 +736,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 },
             )
+        }
+    }
+
+    // Keep an embedding for each model, so switching quantization does not
+    // silently reuse a profile computed with different encoder weights.
+    private fun embeddingFile(directory: File, variant: ModelVariant): File =
+        File(directory, if (variant.id == QwenModel.defaultVariant.id) "speaker.json" else "speaker-${variant.id}.json")
+
+    private fun ensureVoiceEmbedding(native: QwenEngine, variant: ModelVariant, voice: VoiceProfileEntity): String {
+        val reference = File(voice.referenceWavPath)
+        val directory = reference.parentFile ?: error("Voice directory missing")
+        val target = embeddingFile(directory, variant)
+        if (target.isFile && target.length() > 0) return target.absolutePath
+        require(reference.isFile) { "Voice reference missing; please import the audio again" }
+        val temp = File(directory, "${target.nameWithoutExtension}.tmp.json")
+        try {
+            _uiState.update { it.copy(status = "Creating voice embedding for ${variant.label}") }
+            if (!native.extractSpeakerEmbedding(reference.absolutePath, temp.absolutePath)) {
+                error(native.getLastError() ?: "Speaker embedding extraction failed")
+            }
+            check(temp.isFile && temp.length() > 0 && temp.renameTo(target)) { "Could not save voice embedding" }
+            return target.absolutePath
+        } finally {
+            temp.delete()
         }
     }
 
@@ -854,7 +905,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val threads = selectedCpuThreadCount()
         native.setCpuThreads(threads)
         if (!_uiState.value.loaded) {
-            if (!native.loadModels(modelDir.absolutePath, variant.talkerName)) {
+            if (!native.loadModels(modelDirectory(variant).absolutePath, variant.talkerName)) {
                 error(native.getLastError() ?: "Native model load failed")
             }
             val caps = native.getModelCapabilities()
@@ -977,20 +1028,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun isModelReady(variant: ModelVariant): Boolean =
         variant.files.all { file ->
-            val local = File(modelDir, file.name)
-            local.isFile && local.length() >= file.sizeBytes
+            val local = File(modelDirectory(variant), file.name)
+            local.isFile && (if (variant.id == "q8_0") local.length() == file.sizeBytes else local.length() >= file.sizeBytes)
         }
 
     private fun downloadFiles(variant: ModelVariant) {
         var completedBytes = 0L
         variant.files.forEachIndexed { index, file ->
-            val target = File(modelDir, file.name)
-            if (target.isFile && target.length() >= file.sizeBytes) {
+            val target = File(modelDirectory(variant), file.name)
+            if (target.isFile && (if (variant.id == "q8_0") target.length() == file.sizeBytes else target.length() >= file.sizeBytes)) {
                 completedBytes += file.sizeBytes
                 return@forEachIndexed
             }
             val url = file.url ?: error("${file.name} is a local experiment file. Use scripts/install_nvfp4_android.ps1 to sideload it.")
-            val temp = File(modelDir, "${file.name}.download")
+            val temp = File(modelDirectory(variant), "${file.name}.download")
             val connection = (URL(url).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
                 connectTimeout = 30_000
@@ -1024,7 +1075,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             connection.disconnect()
 
-            if (temp.length() < file.sizeBytes) {
+            if (temp.length() < file.sizeBytes || (variant.id == "q8_0" && temp.length() != file.sizeBytes)) {
                 temp.delete()
                 error("Downloaded ${file.name} is incomplete")
             }
@@ -1367,6 +1418,19 @@ private fun VoicesScreen(viewModel: MainViewModel) {
                         Text("Cancel")
                     }
                 }
+                Text("Reference duration (import only)", style = MaterialTheme.typography.titleSmall)
+                referenceDurations.chunked(2).forEach { durations ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        durations.forEach { seconds ->
+                            FilterChip(
+                                selected = state.referenceSeconds == seconds,
+                                onClick = { viewModel.updateReferenceSeconds(seconds) },
+                                enabled = !state.busy && !recorderState.isRecording,
+                                label = { Text(if (seconds == 30) "30 sec" else "${seconds / 60} min") },
+                            )
+                        }
+                    }
+                }
                 OutlinedButton(
                     onClick = { importLauncher.launch(arrayOf("audio/*")) },
                     enabled = state.modelReady && !state.busy && !recorderState.isRecording && state.supportsCloning != false,
@@ -1375,7 +1439,7 @@ private fun VoicesScreen(viewModel: MainViewModel) {
                     Text("Import Audio (MP3 / WAV / M4A)")
                 }
                 Text(
-                    "Uses the first 30 seconds locally. No microphone required.",
+                    "Uses up to ${state.referenceSeconds} seconds locally. Long references are experimental. No microphone required.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 if (state.busy) {
@@ -1519,6 +1583,7 @@ private fun SettingsScreen(viewModel: MainViewModel) {
             state = state,
             onDownload = viewModel::downloadModel,
             onLoad = viewModel::loadModel,
+            onSelectModel = viewModel::selectModel,
         )
         RuntimePanel(
             state = state,
@@ -1688,6 +1753,7 @@ private fun ModelPanel(
     state: QwenTtsUiState,
     onDownload: () -> Unit,
     onLoad: () -> Unit,
+    onSelectModel: (String) -> Unit,
 ) {
     val selectedVariant = QwenModel.variantById(state.selectedModelId)
     ElevatedCard(colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -1705,6 +1771,17 @@ private fun ModelPanel(
                 }
                 AssistChip(onClick = {}, label = { Text(if (state.modelReady) "Ready" else "Missing") })
             }
+
+            Text("Model quality", style = MaterialTheme.typography.titleSmall)
+            QwenModel.variants.forEach { variant ->
+                FilterChip(
+                    selected = state.selectedModelId == variant.id,
+                    onClick = { onSelectModel(variant.id) },
+                    enabled = !state.busy,
+                    label = { Text(variant.label) },
+                )
+            }
+            Text("Q8 uses more storage and memory. Switch back to Q4 if needed.", style = MaterialTheme.typography.bodySmall)
 
             if (state.downloading) {
                 LinearProgressIndicator(progress = { state.downloadProgress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
