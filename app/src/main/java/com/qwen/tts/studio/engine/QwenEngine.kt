@@ -13,7 +13,7 @@ class QwenEngine : AutoCloseable {
         val languageId: Int = 2050,
         val instruction: String? = null,
         val speaker: String? = null,
-        val maxAudioTokens: Int = 512,
+        val maxAudioTokens: Int = 1024,
     )
 
     class NativeResult(
@@ -61,6 +61,20 @@ class QwenEngine : AutoCloseable {
         params: NativeParams = NativeParams(),
     ): NativeResult =
         nativeSynthesize(nativePtr, text, referenceWav, speakerEmbeddingPath, params)
+
+    fun extractIclPrompt(referenceWav: String, referenceText: String, outputPath: String): Boolean =
+        try {
+            nativeExtractIclPrompt(nativePtr, referenceWav, referenceText, outputPath)
+        } catch (e: UnsatisfiedLinkError) {
+            throw IllegalStateException("This native engine does not expose Full ICL extraction", e)
+        }
+
+    fun synthesizeWithIclPrompt(text: String, promptPath: String, params: NativeParams): NativeResult =
+        try {
+            nativeSynthesizeWithIclPrompt(nativePtr, text, promptPath, params)
+        } catch (e: UnsatisfiedLinkError) {
+            throw IllegalStateException("This native engine does not expose Full ICL synthesis", e)
+        }
 
     fun getLastError(): String? = nativeGetLastError(nativePtr)
 
@@ -114,6 +128,8 @@ class QwenEngine : AutoCloseable {
         speakerEmbeddingPath: String?,
         params: NativeParams?,
     ): NativeResult
+    private external fun nativeExtractIclPrompt(ptr: Long, referenceWav: String, referenceText: String, outputPath: String): Boolean
+    private external fun nativeSynthesizeWithIclPrompt(ptr: Long, text: String, promptPath: String, params: NativeParams): NativeResult
     private external fun nativeGetLastError(ptr: Long): String?
     private external fun nativeGetModelCapabilities(ptr: Long): NativeCapabilities?
     private external fun nativeExtractSpeakerEmbedding(ptr: Long, referenceWav: String, outputPath: String): Boolean

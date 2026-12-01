@@ -156,7 +156,7 @@ private val backendOptions = listOf(
 )
 
 private val defaultBackendOption = backendOptions.first { it.id == "cpu" }
-private val referenceDurations = listOf(30, 60, 120, 180)
+private val referenceDurations = listOf(10, 15, 30, 60, 120, 180)
 
 private object QwenModel {
     private const val repo = "Serveurperso/Qwen3-TTS-GGUF"
@@ -184,7 +184,19 @@ private object QwenModel {
         tokenizerUrl = "https://huggingface.co/$repo/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-tokenizer-12hz-Q8_0.gguf?download=true",
     )
 
-    val variants = listOf(defaultVariant, highQualityVariant)
+    private val largeVariant = variant(
+        id = "1_7b_q8_0",
+        label = "1.7B Q8_0 (experimental)",
+        displayName = "Qwen3-TTS 1.7B Base Q8_0",
+        talkerName = "qwen-talker-1.7b-base-Q8_0.gguf",
+        tokenizerName = "qwen-tokenizer-12hz-Q8_0.gguf",
+        talkerSizeBytes = 2_079_448_256L,
+        tokenizerSizeBytes = 291_150_624L,
+        talkerUrl = "https://huggingface.co/$repo/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-talker-1.7b-base-Q8_0.gguf?download=true",
+        tokenizerUrl = "https://huggingface.co/$repo/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-tokenizer-12hz-Q8_0.gguf?download=true",
+    )
+
+    val variants = listOf(defaultVariant, highQualityVariant, largeVariant)
 
     fun variantById(id: String): ModelVariant =
         variants.firstOrNull { it.id == id } ?: defaultVariant
@@ -235,10 +247,10 @@ data class QwenTtsUiState(
     val playingGenerationId: Long? = null,
     val operationElapsedMillis: Long = 0,
     val synthesisFrames: Int = 0,
-    val maxAudioTokens: Int = 512,
+    val maxAudioTokens: Int = 1024,
     val cpuThreads: Int = 0,
     val selectedCpuThreads: Int = 0,
-    val selectedLanguageId: Int = 2050,
+    val selectedLanguageId: Int = 2054,
     val tokenizeMillis: Long = 0,
     val encodeMillis: Long = 0,
     val generateMillis: Long = 0,
@@ -263,7 +275,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val generationDir = File(application.filesDir, "generations")
     private val dao = QwenDatabase.getDatabase(application).qwenDao()
     private val preferences = application.getSharedPreferences("qwen_settings", android.content.Context.MODE_PRIVATE)
-    private val initialVariant = QwenModel.variantById(preferences.getString("model_id", QwenModel.defaultVariant.id) ?: QwenModel.defaultVariant.id)
+    private val initialVariant = QwenModel.variantById(preferences.getString("model_id", "1_7b_q8_0") ?: "1_7b_q8_0")
     private val recorder = VoiceRecorder()
 
     val voices = dao.observeVoices().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -273,7 +285,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(
         QwenTtsUiState(
             selectedModelId = initialVariant.id,
-            referenceSeconds = preferences.getInt("reference_seconds", 180).takeIf { it in referenceDurations } ?: 180,
+            referenceSeconds = preferences.getInt("reference_seconds", 15).takeIf { it in referenceDurations } ?: 15,
             modelReady = isModelReady(initialVariant),
             downloadTotalBytes = initialVariant.totalBytes,
         ),
@@ -463,13 +475,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     try {
-                        native.synthesize(
-                            text = text,
-                            speakerEmbeddingPath = selectedVoice?.let { voice ->
-                                ensureVoiceEmbedding(native, variant, voice)
-                            },
-                            params = QwenEngine.NativeParams(languageId = _uiState.value.selectedLanguageId),
-                        )
+                        val params = QwenEngine.NativeParams(languageId = _uiState.value.selectedLanguageId)
+                        val transcript = selectedVoice?.let { voice ->
+                            File(File(voice.referenceWavPath).parentFile, "reference-transcript.txt")
+                                .takeIf { it.isFile }?.readText()?.trim()
+                        }
+                        if (selectedVoice != null && File(selectedVoice.speakerEmbeddingPath).name.startsWith("icl-")) {
+                            require(!transcript.isNullOrBlank()) { "Full ICL transcript missing; re-import this voice." }
+                        }
+                        if (selectedVoice != null && !transcript.isNullOrBlank()) {
+                            val promptPath = ensureIclPrompt(native, variant, File(selectedVoice.referenceWavPath), transcript)
+                            native.synthesizeWithIclPrompt(text, promptPath, params)
+                        } else {
+                            native.synthesize(
+                                text = text,
+                                speakerEmbeddingPath = selectedVoice?.let { voice -> ensureVoiceEmbedding(native, variant, voice) },
+                                params = params,
+                            )
+                        }
                     } finally {
                         _uiState.update {
                             it.copy(activeBackendName = native.getActiveBackendName()?.takeIf { name -> name.isNotBlank() })
@@ -502,7 +525,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(
                             busy = false,
                             loaded = true,
-                            status = "Speech ready",
+                            status = if (_uiState.value.synthesisFrames >= _uiState.value.maxAudioTokens || nativeResult.audio.size.toLong() >= sampleRate.toLong() * 1024 * 80 / 1000) "Speech ready — token limit reached, text may be incomplete" else "Speech ready",
                             sampleRate = sampleRate,
                             sampleCount = nativeResult.audio.size,
                             synthesisMillis = nativeResult.timeMs,
@@ -554,10 +577,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importVoice(name: String, uri: Uri) {
+    fun importVoice(name: String, uri: Uri, referenceText: String = "") {
         if (_uiState.value.busy || recorderState.value.isRecording) return
         val maxSeconds = _uiState.value.referenceSeconds
-        createVoice(name) { reference ->
+        val transcript = referenceText.trim()
+        if (transcript.isNotEmpty() && maxSeconds > 30) {
+            _uiState.update { it.copy(error = "For Full ICL select 10, 15 or 30 seconds and transcribe exactly that clip.") }
+            return
+        }
+        createVoice(name, transcript) { reference ->
             val audio = decodeVoiceReference(uri, maxSeconds)
             reference.outputStream().buffered().use { writeWav(it, audio, 24_000) }
             audio.size * 1000L / 24_000L
@@ -679,11 +707,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun createVoice(name: String, prepareReference: (File) -> Long) {
+    private fun createVoice(name: String, transcript: String = "", prepareReference: (File) -> Long) {
         if (_uiState.value.busy) return
         val trimmedName = name.trim().ifBlank { "Voice ${voices.value.size + 1}" }
         viewModelScope.launch {
-            startBusy(status = "Creating voice embedding")
+            startBusy(status = if (transcript.isNotBlank()) "Creating Full ICL voice" else "Creating voice embedding")
             val voiceId = "voice-${java.util.UUID.randomUUID()}"
             val targetDir = File(voiceDir, voiceId)
             val created = runCatching {
@@ -697,16 +725,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (caps?.supportsCloning == false) {
                         error("The loaded model does not expose a speaker encoder.")
                     }
-                    val embedding = embeddingFile(targetDir, variant)
-                    _uiState.update { it.copy(status = "Extracting voice from ${durationMillis / 1000}s of audio") }
-                    if (!native.extractSpeakerEmbedding(reference.absolutePath, embedding.absolutePath)) {
-                        error(native.getLastError() ?: "Speaker embedding extraction failed")
+                    val profilePath = if (transcript.isNotBlank()) {
+                        val prompt = try {
+                            ensureIclPrompt(native, variant, reference, transcript)
+                        } finally {
+                            // Release encoder and model memory before the next synthesis.
+                            engine?.close()
+                            engine = null
+                            _uiState.update { it.copy(loaded = false) }
+                        }
+                        File(targetDir, "reference-transcript.txt").writeText(transcript)
+                        prompt
+                    } else {
+                        val embedding = embeddingFile(targetDir, variant)
+                        _uiState.update { it.copy(status = "Extracting voice from ${durationMillis / 1000}s of audio") }
+                        if (!native.extractSpeakerEmbedding(reference.absolutePath, embedding.absolutePath)) {
+                            error(native.getLastError() ?: "Speaker embedding extraction failed")
+                        }
+                        embedding.absolutePath
                     }
                     VoiceProfileEntity(
                         voiceId = voiceId,
                         name = makeUniqueVoiceName(trimmedName),
                         referenceWavPath = reference.absolutePath,
-                        speakerEmbeddingPath = embedding.absolutePath,
+                        speakerEmbeddingPath = profilePath,
                         durationMillis = durationMillis,
                     )
                 }
@@ -720,7 +762,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(
                             busy = false,
                             selectedVoiceId = voice.voiceId,
-                            status = "Voice created",
+                            status = if (transcript.isNotBlank()) "Full ICL voice created" else "Voice created",
                             error = null,
                         )
                     }
@@ -743,6 +785,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // silently reuse a profile computed with different encoder weights.
     private fun embeddingFile(directory: File, variant: ModelVariant): File =
         File(directory, if (variant.id == QwenModel.defaultVariant.id) "speaker.json" else "speaker-${variant.id}.json")
+
+    private fun ensureIclPrompt(native: QwenEngine, variant: ModelVariant, reference: File, transcript: String): String {
+        require(reference.isFile) { "Voice reference missing; please import again" }
+        require(transcript.isNotBlank()) { "Full ICL requires an exact reference transcript" }
+        val directory = reference.parentFile ?: error("Voice directory missing")
+        val target = File(directory, "icl-${variant.id}.json")
+        if (target.isFile && target.length() > 0) return target.absolutePath
+        val temp = File(directory, "icl-${variant.id}.tmp.json")
+        try {
+            _uiState.update { it.copy(status = "Creating Full ICL prompt for ${variant.label}") }
+            if (!native.extractIclPrompt(reference.absolutePath, transcript, temp.absolutePath)) {
+                error(native.getLastError() ?: "Full ICL prompt extraction failed")
+            }
+            check(temp.isFile && temp.length() > 0 && temp.renameTo(target)) { "Could not save Full ICL prompt" }
+            return target.absolutePath
+        } finally {
+            temp.delete()
+        }
+    }
 
     private fun ensureVoiceEmbedding(native: QwenEngine, variant: ModelVariant, voice: VoiceProfileEntity): String {
         val reference = File(voice.referenceWavPath)
@@ -897,6 +958,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun ensureEngineLoaded(variant: ModelVariant): QwenEngine {
+        // Reduce native peak RAM for the larger experimental model.
+        android.system.Os.setenv("QWEN3_TTS_LOW_MEM", if (variant.id == "1_7b_q8_0") "1" else "0", true)
         val native = engine ?: QwenEngine().also { engine = it }
         val backend = selectedBackendOption()
         if (!native.setBackendPreference(backend.preference)) {
@@ -1029,14 +1092,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun isModelReady(variant: ModelVariant): Boolean =
         variant.files.all { file ->
             val local = File(modelDirectory(variant), file.name)
-            local.isFile && (if (variant.id == "q8_0") local.length() == file.sizeBytes else local.length() >= file.sizeBytes)
+            local.isFile && (if (variant.id != QwenModel.defaultVariant.id) local.length() == file.sizeBytes else local.length() >= file.sizeBytes)
         }
 
     private fun downloadFiles(variant: ModelVariant) {
         var completedBytes = 0L
         variant.files.forEachIndexed { index, file ->
             val target = File(modelDirectory(variant), file.name)
-            if (target.isFile && (if (variant.id == "q8_0") target.length() == file.sizeBytes else target.length() >= file.sizeBytes)) {
+            if (target.isFile && (if (variant.id != QwenModel.defaultVariant.id) target.length() == file.sizeBytes else target.length() >= file.sizeBytes)) {
                 completedBytes += file.sizeBytes
                 return@forEachIndexed
             }
@@ -1075,7 +1138,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             connection.disconnect()
 
-            if (temp.length() < file.sizeBytes || (variant.id == "q8_0" && temp.length() != file.sizeBytes)) {
+            if (temp.length() < file.sizeBytes || (variant.id != QwenModel.defaultVariant.id && temp.length() != file.sizeBytes)) {
                 temp.delete()
                 error("Downloaded ${file.name} is incomplete")
             }
@@ -1349,6 +1412,8 @@ private fun VoicesScreen(viewModel: MainViewModel) {
     val recorderState by viewModel.recorderState.collectAsState()
     val context = LocalContext.current
     var voiceName by remember { mutableStateOf("") }
+    var referenceText by remember { mutableStateOf("") }
+    var fullIcl by remember { mutableStateOf(true) }
     var hasPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
@@ -1360,7 +1425,7 @@ private fun VoicesScreen(viewModel: MainViewModel) {
     }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            viewModel.importVoice(voiceName, uri)
+            viewModel.importVoice(voiceName, uri, if (fullIcl) referenceText else "")
         }
     }
 
@@ -1418,25 +1483,47 @@ private fun VoicesScreen(viewModel: MainViewModel) {
                         Text("Cancel")
                     }
                 }
+                Text("Cloning mode (audio import)", style = MaterialTheme.typography.titleSmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = !fullIcl, onClick = { fullIcl = false }, enabled = !state.busy,
+                        label = { Text("Voice embedding") })
+                    FilterChip(selected = fullIcl, onClick = {
+                        fullIcl = true
+                        if (state.referenceSeconds > 30) viewModel.updateReferenceSeconds(15)
+                    }, enabled = !state.busy && !recorderState.isRecording,
+                        label = { Text("Full ICL") })
+                }
+                if (fullIcl) {
+                    OutlinedTextField(
+                        value = referenceText,
+                        onValueChange = { referenceText = it },
+                        label = { Text("Exact reference transcript") },
+                        enabled = !state.busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 3,
+                    )
+                    Text("Use a clean clip of 10–30 seconds. Transcribe the actual imported audio word for word. No automatic fallback to embedding mode.", style = MaterialTheme.typography.bodySmall)
+                }
                 Text("Reference duration (import only)", style = MaterialTheme.typography.titleSmall)
-                referenceDurations.chunked(2).forEach { durations ->
+                referenceDurations.filter { !fullIcl || it <= 30 }.chunked(2).forEach { durations ->
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         durations.forEach { seconds ->
                             FilterChip(
                                 selected = state.referenceSeconds == seconds,
                                 onClick = { viewModel.updateReferenceSeconds(seconds) },
                                 enabled = !state.busy && !recorderState.isRecording,
-                                label = { Text(if (seconds == 30) "30 sec" else "${seconds / 60} min") },
+                                label = { Text(if (seconds < 60) "$seconds sec" else "${seconds / 60} min") },
                             )
                         }
                     }
                 }
                 OutlinedButton(
                     onClick = { importLauncher.launch(arrayOf("audio/*")) },
-                    enabled = state.modelReady && !state.busy && !recorderState.isRecording && state.supportsCloning != false,
+                    enabled = state.modelReady && !state.busy && !recorderState.isRecording && state.supportsCloning != false &&
+                        (!fullIcl || (referenceText.isNotBlank() && state.referenceSeconds <= 30)),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Import Audio (MP3 / WAV / M4A)")
+                    Text(if (fullIcl) "Import Audio — Full ICL" else "Import Audio (MP3 / WAV / M4A)")
                 }
                 Text(
                     "Uses up to ${state.referenceSeconds} seconds locally. Long references are experimental. No microphone required.",
@@ -1781,7 +1868,7 @@ private fun ModelPanel(
                     label = { Text(variant.label) },
                 )
             }
-            Text("Q8 uses more storage and memory. Switch back to Q4 if needed.", style = MaterialTheme.typography.bodySmall)
+            Text("1.7B and Q8 use more storage and memory. Switch back to 0.6B Q4 if needed.", style = MaterialTheme.typography.bodySmall)
 
             if (state.downloading) {
                 LinearProgressIndicator(progress = { state.downloadProgress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())

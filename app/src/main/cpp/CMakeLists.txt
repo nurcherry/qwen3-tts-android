@@ -144,6 +144,16 @@ target_link_libraries(qwen3_tts PUBLIC
 )
 target_compile_definitions(qwen3_tts PRIVATE QWEN3_TTS_EXPORT)
 
+# Full ICL requires these JNI entry points in the pinned native submodule.
+file(READ "${QWEN3_TTS_ROOT}/src/qwen3_tts_jni.cpp" QWEN_JNI_SOURCE)
+foreach(QWEN_ICL_METHOD nativeExtractIclPrompt nativeSynthesizeWithIclPrompt)
+    string(FIND "${QWEN_JNI_SOURCE}" "Java_com_qwen_tts_studio_engine_QwenEngine_${QWEN_ICL_METHOD}" QWEN_ICL_OFFSET)
+    if(QWEN_ICL_OFFSET EQUAL -1)
+        message(FATAL_ERROR "Full ICL JNI entry point missing: ${QWEN_ICL_METHOD}")
+    endif()
+endforeach()
+unset(QWEN_JNI_SOURCE)
+
 add_library(qwen3_tts_jni SHARED
     "${QWEN3_TTS_ROOT}/src/qwen3_tts_jni.cpp"
 )
